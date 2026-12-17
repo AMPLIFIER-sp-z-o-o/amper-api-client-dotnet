@@ -1051,6 +1051,146 @@ namespace Amplifier
             }
         }
 
+        /// <summary>
+        /// Reads orders from orders-translator as a stream and passes them to <paramref name="processBatch"/>
+        /// in batches of <paramref name="batchSize"/>, without loading the whole response into memory.
+        /// Throws when WS fails or the list is incomplete; batches processed before the failure stay processed.
+        /// Time spent in <paramref name="processBatch"/> does not count against the HTTP timeout.
+        /// </summary>
+        /// <param name="status">Value of the status filter, e.g. "Pending,Awaiting_Fulfilment". Empty means no filter.</param>
+        /// <param name="filters">Additional query parameters, e.g. { "amp_import", "1" }.</param>
+        /// <returns>The number of orders passed to <paramref name="processBatch"/>.</returns>
+        public System.Threading.Tasks.Task<int> StreamOrdersAsync(string status, Func<List<Order>, System.Threading.Tasks.Task> processBatch,
+            int batchSize = 100, IDictionary<string, string>? filters = null)
+        {
+            return StreamListAsync("orders", "orders-translator/", status, filters, processBatch, batchSize);
+        }
+
+        /// <summary>
+        /// Reads documents from documents-translator as a stream and passes them to <paramref name="processBatch"/>
+        /// in batches of <paramref name="batchSize"/>, without loading the whole response into memory.
+        /// Throws when WS fails or the list is incomplete; batches processed before the failure stay processed.
+        /// Time spent in <paramref name="processBatch"/> does not count against the HTTP timeout.
+        /// </summary>
+        /// <param name="status">Value of the status filter, e.g. "APPROVED". Empty means no filter.</param>
+        /// <param name="filters">Additional query parameters.</param>
+        /// <returns>The number of documents passed to <paramref name="processBatch"/>.</returns>
+        public System.Threading.Tasks.Task<int> StreamDocumentsAsync(string status, Func<List<Document>, System.Threading.Tasks.Task> processBatch,
+            int batchSize = 100, IDictionary<string, string>? filters = null)
+        {
+            return StreamListAsync("documents", "documents-translator/", status, filters, processBatch, batchSize);
+        }
+
+        private async System.Threading.Tasks.Task<int> StreamListAsync<T>(string kind, string resource, string status,
+            IDictionary<string, string>? filters, Func<List<T>, System.Threading.Tasks.Task> processBatch, int batchSize)
+        {
+            if (processBatch == null)
+                throw new ArgumentNullException(nameof(processBatch));
+            if (batchSize <= 0)
+                throw new ArgumentOutOfRangeException(nameof(batchSize));
+
+            var query = new List<string>();
+            if (!string.IsNullOrEmpty(status))
+                query.Add("status=" + Uri.EscapeDataString(status));
+            if (filters != null)
+                query.AddRange(filters.Select(f => Uri.EscapeDataString(f.Key) + "=" + Uri.EscapeDataString(f.Value ?? "")));
+            string uri = _wsConfig.B2BWSUrl.Replace("api/", "") + resource + (query.Count > 0 ? "?" + string.Join("&", query) : "");
+
+            int total = 0;
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                await ValidateJWTToken();
+                await CreateLogEntryAsync(LogSeverity.Info, $"About to stream list of {kind} for {uri}");
+
+                TimeSpan budget = _client.Timeout;
+                bool limited = budget != System.Threading.Timeout.InfiniteTimeSpan;
+                var download = System.Diagnostics.Stopwatch.StartNew();
+                var batch = new List<T>(batchSize);
+                using (var limit = new System.Threading.CancellationTokenSource())
+                {
+                    if (limited)
+                        limit.CancelAfter(budget);
+                    try
+                    {
+                        using (var response = await _client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, limit.Token))
+                        using (limit.Token.Register(response.Dispose))
+                        {
+                            if (!response.IsSuccessStatusCode)
+                                throw new HttpRequestException($"HTTP {(int)response.StatusCode} while getting list of {kind}; " +
+                                    await response.Content.ReadAsStringAsync());
+
+                            using (var stream = await response.Content.ReadAsStreamAsync())
+                            using (var text = new StreamReader(stream, Encoding.UTF8))
+                            using (var reader = new JsonTextReader(text)
+                                   {
+                                       // Same values as deserializing straight into the model: dates and decimals
+                                       // are converted by the model's property types, not guessed by the reader.
+                                       DateParseHandling = DateParseHandling.None,
+                                       FloatParseHandling = FloatParseHandling.Decimal
+                                   })
+                            {
+                                var serializer = JsonSerializer.CreateDefault();
+                                if (!await reader.ReadAsync(limit.Token) || reader.TokenType != JsonToken.StartArray)
+                                    throw new JsonSerializationException($"WS did not return a list of {kind}.");
+                                while (await reader.ReadAsync(limit.Token) && reader.TokenType != JsonToken.EndArray)
+                                {
+                                    JToken element = await JToken.ReadFromAsync(reader, limit.Token);
+                                    if (element.Type == JTokenType.Null)
+                                        continue;
+                                    if (element.Type != JTokenType.Object)
+                                        throw new JsonSerializationException($"Invalid item on the list of {kind}.");
+                                    batch.Add(element.ToObject<T>(serializer)!);
+                                    if (batch.Count < batchSize)
+                                        continue;
+
+                                    download.Stop();
+                                    if (limited)
+                                        limit.CancelAfter(System.Threading.Timeout.InfiniteTimeSpan);
+                                    limit.Token.ThrowIfCancellationRequested();
+                                    await processBatch(batch);
+                                    total += batch.Count;
+                                    batch = new List<T>(batchSize);
+                                    if (limited)
+                                    {
+                                        TimeSpan left = budget - download.Elapsed;
+                                        if (left <= TimeSpan.Zero)
+                                            throw new TimeoutException($"Timed out while getting list of {kind}.");
+                                        limit.CancelAfter(left);
+                                    }
+                                    download.Start();
+                                }
+                                if (reader.TokenType != JsonToken.EndArray)
+                                    throw new JsonSerializationException($"Incomplete list of {kind} from WS.");
+                                if (await reader.ReadAsync(limit.Token))
+                                    throw new JsonSerializationException($"Unexpected content after the list of {kind}.");
+                            }
+                        }
+                    }
+                    catch (Exception e) when (limit.IsCancellationRequested && !(e is TimeoutException))
+                    {
+                        throw new TimeoutException($"Timed out while getting list of {kind}.", e);
+                    }
+                }
+
+                if (batch.Count > 0)
+                {
+                    await processBatch(batch);
+                    total += batch.Count;
+                }
+                watch.Stop();
+                await CreateLogEntryAsync(LogSeverity.Info,
+                    $"Success while streaming list of {kind} after {watch.ElapsedMilliseconds} ms; {total} processed.");
+                return total;
+            }
+            catch (Exception e)
+            {
+                await CreateLogEntryAsync(LogSeverity.Error,
+                    $"FAILURE while streaming list of {kind} after {watch.ElapsedMilliseconds} ms; {total} processed. {e.Message}", e);
+                throw;
+            }
+        }
+
         public async System.Threading.Tasks.Task<Document> GetDocument(string id)
         {
             try
@@ -1112,8 +1252,82 @@ namespace Amplifier
                 await CreateLogEntryAsync(LogSeverity.Error, e.Message, e);
                 return e.Message;
             }
-        }        
-        
+        }
+
+        /// <summary>
+        /// Changes the status of an order and returns true only when WS confirms the change:
+        /// HTTP 204, or a successful response with the same token and status. Never throws.
+        /// </summary>
+        public System.Threading.Tasks.Task<bool> TryChangeOrderStatus(string status, string token)
+        {
+            return TryChangeStatusAsync("order", "orders-translator/", status, token, result =>
+            {
+                string? confirmed = (string?)result["token"];
+                return Guid.TryParse(confirmed, out Guid confirmedGuid) && Guid.TryParse(token, out Guid tokenGuid)
+                    ? confirmedGuid == tokenGuid
+                    : string.Equals(confirmed, token, StringComparison.Ordinal);
+            });
+        }
+
+        /// <summary>
+        /// Changes the status of a document and returns true only when WS confirms the change:
+        /// HTTP 204, or a successful response with the same id and status. Never throws.
+        /// </summary>
+        public System.Threading.Tasks.Task<bool> TryChangeDocumentStatus(string status, string id)
+        {
+            // Only an integer or text id counts: 12.4 or 12.0 must not be rounded into a match for 12.
+            return TryChangeStatusAsync("document", "documents-translator/", status, id, result =>
+                result["id"] is JValue confirmed &&
+                (confirmed.Type == JTokenType.Integer || confirmed.Type == JTokenType.String) &&
+                string.Equals(Convert.ToString(confirmed.Value, System.Globalization.CultureInfo.InvariantCulture), id, StringComparison.Ordinal));
+        }
+
+        private async System.Threading.Tasks.Task<bool> TryChangeStatusAsync(string kind, string resource, string status,
+            string id, Func<JObject, bool> sameObject)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(status) || string.IsNullOrWhiteSpace(id))
+                    throw new ArgumentException($"Missing status or identifier when changing {kind} status.");
+                await ValidateJWTToken();
+                await CreateLogEntryAsync(LogSeverity.Info, $"About to change {kind} status to {status} for {id}");
+                string uri = _wsConfig.B2BWSUrl.Replace("api/", "") + resource + Uri.EscapeDataString(id) + "/";
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                using (var request = new HttpRequestMessage(new HttpMethod("PATCH"), uri)
+                {
+                    Content = new StringContent(JsonConvert.SerializeObject(new { status }), Encoding.UTF8, "application/json")
+                })
+                using (var response = await _client.SendAsync(request))
+                {
+                    string content = response.Content == null ? "" : await response.Content.ReadAsStringAsync();
+                    watch.Stop();
+                    if (!response.IsSuccessStatusCode)
+                    {
+                        await CreateLogEntryAsync(LogSeverity.Error, $"FAILURE while changing {kind} status for {id} after " +
+                            $"{watch.ElapsedMilliseconds} ms; HTTP {(int)response.StatusCode}; {content}");
+                        return false;
+                    }
+                    if (response.StatusCode != System.Net.HttpStatusCode.NoContent)
+                    {
+                        JObject result = JObject.Parse(content);
+                        if (!sameObject(result) || !string.Equals((string?)result["status"], status, StringComparison.OrdinalIgnoreCase))
+                        {
+                            await CreateLogEntryAsync(LogSeverity.Error, $"WS did not confirm {kind} status {status} for {id}; {content}");
+                            return false;
+                        }
+                    }
+                    await CreateLogEntryAsync(LogSeverity.Info, $"Success while changing {kind} status for {id} after " +
+                        $"{watch.ElapsedMilliseconds} ms.");
+                    return true;
+                }
+            }
+            catch (Exception e)
+            {
+                await CreateLogEntryAsync(LogSeverity.Error, e.Message, e);
+                return false;
+            }
+        }
+
         public async System.Threading.Tasks.Task SendUnitOfMeasuresAsync(List<UnitOfMeasure> units)
         {
             try
