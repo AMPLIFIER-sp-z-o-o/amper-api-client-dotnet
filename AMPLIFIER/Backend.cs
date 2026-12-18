@@ -1328,6 +1328,67 @@ namespace Amplifier
             }
         }
 
+        /// <summary>
+        /// Reports to WS that an imported order was saved in the ERP under <paramref name="erpNumber"/>
+        /// (POST orders-translator/{token}/import-result/ with attempt and zk_number).
+        /// Returns true only for HTTP 204. Never throws.
+        /// </summary>
+        /// <param name="attempt">The attempt number WS sent in the order's order_metadata.</param>
+        public System.Threading.Tasks.Task<bool> TryReportImportResult(string token, int attempt, string erpNumber)
+        {
+            return TryPostImportResultAsync(token, attempt, "zk_number", erpNumber);
+        }
+
+        /// <summary>
+        /// Reports to WS that an imported order could not be saved in the ERP
+        /// (POST orders-translator/{token}/import-result/ with attempt and error_code).
+        /// <paramref name="errorCode"/> must be one of "payment", "price", "confirmation" or "subiekt";
+        /// WS rejects any other value with HTTP 400, and this method then returns false.
+        /// Returns true only for HTTP 204. Never throws.
+        /// </summary>
+        /// <param name="attempt">The attempt number WS sent in the order's order_metadata.</param>
+        public System.Threading.Tasks.Task<bool> TryReportImportError(string token, int attempt, string errorCode)
+        {
+            return TryPostImportResultAsync(token, attempt, "error_code", errorCode);
+        }
+
+        private async System.Threading.Tasks.Task<bool> TryPostImportResultAsync(string token, int attempt, string field, string value)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(token) || attempt <= 0 || string.IsNullOrWhiteSpace(value))
+                    throw new ArgumentException($"Missing token, attempt or {field} when reporting import result.");
+                await ValidateJWTToken();
+                await CreateLogEntryAsync(LogSeverity.Info, $"About to report import result for {token}, attempt {attempt}: {field} {value}");
+                string uri = _wsConfig.B2BWSUrl.Replace("api/", "") + "orders-translator/" + Uri.EscapeDataString(token) + "/import-result/";
+                var body = new JObject { ["attempt"] = attempt, [field] = value };
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                using (var request = new HttpRequestMessage(HttpMethod.Post, uri)
+                {
+                    Content = new StringContent(body.ToString(Newtonsoft.Json.Formatting.None), Encoding.UTF8, "application/json")
+                })
+                // Only the status matters: the body of an error response is not downloaded.
+                using (var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead))
+                {
+                    watch.Stop();
+                    if (response.StatusCode != System.Net.HttpStatusCode.NoContent)
+                    {
+                        await CreateLogEntryAsync(LogSeverity.Error, $"WS did not confirm import result for {token}, attempt {attempt} " +
+                            $"after {watch.ElapsedMilliseconds} ms; HTTP {(int)response.StatusCode}");
+                        return false;
+                    }
+                    await CreateLogEntryAsync(LogSeverity.Info, $"Success while reporting import result for {token}, attempt {attempt} " +
+                        $"after {watch.ElapsedMilliseconds} ms.");
+                    return true;
+                }
+            }
+            catch (Exception e)
+            {
+                await CreateLogEntryAsync(LogSeverity.Error, e.Message, e);
+                return false;
+            }
+        }
+
         public async System.Threading.Tasks.Task SendUnitOfMeasuresAsync(List<UnitOfMeasure> units)
         {
             try

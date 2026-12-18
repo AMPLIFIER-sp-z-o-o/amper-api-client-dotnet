@@ -24,7 +24,7 @@ You can add this package to your project by using:
 
   ```xml
   <ItemGroup>
-      <PackageReference Include="AmperApiClient.NET" Version="1.1.216" />
+      <PackageReference Include="AmperApiClient.NET" Version="1.1.217" />
   </ItemGroup>
   ```
 
