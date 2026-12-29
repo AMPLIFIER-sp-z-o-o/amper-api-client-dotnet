@@ -19,6 +19,11 @@ namespace Amplifier
         public string internal_description { get; set; }
         public bool? calculate_using_cumulative_units { get; set; }
         public bool? replace_gratifications { get; set; }
+        /// <summary>
+        /// Sums the percentage reward with the customer's price level discount instead of applying it to the
+        /// already discounted price. Null leaves the setting made in the AMPER panel unchanged.
+        /// </summary>
+        public bool? sum_discounts_with_price_level { get; set; }
         public bool? is_internal { get; set; }
     }
 
